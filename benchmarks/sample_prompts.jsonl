@@ -1,0 +1,15 @@
+{"model": "auto", "messages": [{"role": "user", "content": "What is the capital of France?"}]}
+{"model": "auto", "messages": [{"role": "user", "content": "What is 15 + 27?"}]}
+{"model": "auto", "messages": [{"role": "user", "content": "What is the capital of France?"}]}
+{"model": "auto", "messages": [{"role": "user", "content": "Which city is the capital of France?"}]}
+{"model": "auto", "messages": [{"role": "user", "content": "Explain the difference between a process and a thread."}]}
+{"model": "auto", "messages": [{"role": "user", "content": "Write a Python function to check if a string is a palindrome."}]}
+{"model": "auto", "messages": [{"role": "user", "content": "What is 15 + 27?"}]}
+{"model": "auto", "messages": [{"role": "user", "content": "Can you tell me how processes differ from threads?"}]}
+{"model": "auto", "messages": [{"role": "user", "content": "Translate 'Good morning' to Spanish."}]}
+{"model": "auto", "messages": [{"role": "user", "content": "How do you say 'Good morning' in Spanish?"}]}
+{"model": "auto", "messages": [{"role": "user", "content": "Design a distributed rate limiter using Redis and token buckets."}]}
+{"model": "auto", "messages": [{"role": "user", "content": "List three primary colors."}]}
+{"model": "auto", "messages": [{"role": "user", "content": "Name 3 primary colors."}]}
+{"model": "auto", "messages": [{"role": "user", "content": "Write a SQL query using a window function to rank employees by salary per department."}]}
+{"model": "auto", "messages": [{"role": "user", "content": "What is a complex analytic function in mathematics?"}]}

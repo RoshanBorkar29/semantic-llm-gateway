@@ -5,7 +5,7 @@ import logging
 import time
 from uuid import UUID
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
@@ -19,6 +19,7 @@ from gateway.providers.gemini_adapter import GeminiAdapter
 from gateway.providers.groq_adapter import GroqAdapter
 from gateway.resilience import circuit_registry, execute_with_fallback
 from gateway.router import RouteTarget, model_router
+from gateway.shadow import shadow_evaluator
 from gateway.schemas import (
     ChatCompletionChoice,
     ChatCompletionRequest,
@@ -52,12 +53,12 @@ async def _log_request(
     status_code: int,
     fallback_used: bool = False,
     error_message: str | None = None,
-) -> None:
+) -> UUID | None:
     """Persist request telemetry to PostgreSQL `request_logs` table."""
     try:
         pool = get_pool()
         async with pool.acquire() as conn:
-            await conn.execute(
+            return await conn.fetchval(
                 """
                 INSERT INTO request_logs (
                     virtual_key_id,
@@ -76,6 +77,7 @@ async def _log_request(
                     error_message
                 )
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                RETURNING id
                 """,
                 virtual_key_id,
                 requested_model,
@@ -94,6 +96,24 @@ async def _log_request(
             )
     except Exception as exc:
         logger.warning("Failed to write request_logs entry: %s", exc)
+        return None
+
+
+async def _log_and_maybe_shadow(
+    *,
+    request: ChatCompletionRequest,
+    primary_response: str,
+    **log_kwargs,
+) -> None:
+    """Log the request and trigger background shadow evaluation if sampled."""
+    log_id = await _log_request(**log_kwargs)
+    await shadow_evaluator.maybe_evaluate(
+        request_log_id=log_id,
+        request=request,
+        primary_model=log_kwargs["routed_model"],
+        primary_response=primary_response,
+        providers=providers,
+    )
 
 
 def _pick_streaming_target(targets: list[RouteTarget]) -> tuple[BaseProvider, RouteTarget, bool]:
@@ -320,7 +340,9 @@ async def chat_completions(
         response.model_dump(exclude={"gateway_meta"}),
     )
     background_tasks.add_task(
-        _log_request,
+        _log_and_maybe_shadow,
+        request=request,
+        primary_response=result.content,
         virtual_key_id=key_record.id,
         requested_model=request.model,
         routed_model=result.model,
@@ -336,3 +358,98 @@ async def chat_completions(
     )
 
     return response
+
+
+@app.get("/v1/metrics/summary", tags=["Telemetry"])
+async def metrics_summary() -> dict:
+    """Return aggregate gateway telemetry and circuit breaker states."""
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*)::int AS total_requests,
+                COUNT(*) FILTER (WHERE cache_status IN ('HIT_L1', 'HIT_L2'))::int AS cache_hits,
+                COUNT(*) FILTER (WHERE cache_status = 'HIT_L1')::int AS l1_hits,
+                COUNT(*) FILTER (WHERE cache_status = 'HIT_L2')::int AS l2_hits,
+                COUNT(*) FILTER (WHERE fallback_used)::int AS fallback_count,
+                COALESCE(AVG(latency_ms), 0)::float AS avg_latency_ms,
+                COALESCE(SUM(cost_usd), 0)::float AS total_cost_usd
+            FROM request_logs
+            """
+        )
+        provider_rows = await conn.fetch(
+            """
+            SELECT provider, COUNT(*)::int AS requests, COALESCE(SUM(cost_usd), 0)::float AS cost_usd
+            FROM request_logs
+            GROUP BY provider
+            ORDER BY requests DESC
+            """
+        )
+
+    total = row["total_requests"] if row else 0
+    hits = row["cache_hits"] if row else 0
+    return {
+        "total_requests": total,
+        "cache_hits": hits,
+        "l1_hits": row["l1_hits"] if row else 0,
+        "l2_hits": row["l2_hits"] if row else 0,
+        "cache_hit_rate": round(hits / total, 4) if total > 0 else 0.0,
+        "fallback_count": row["fallback_count"] if row else 0,
+        "avg_latency_ms": round(row["avg_latency_ms"], 2) if row else 0.0,
+        "total_cost_usd": round(row["total_cost_usd"], 6) if row else 0.0,
+        "circuit_states": circuit_registry.status(),
+        "providers": [dict(r) for r in provider_rows],
+    }
+
+
+@app.get("/v1/metrics/logs", tags=["Telemetry"])
+async def metrics_logs(limit: int = Query(default=50, ge=1, le=200)) -> list[dict]:
+    """Return recent request logs for the telemetry dashboard."""
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id::text, requested_model, routed_model, provider, cache_status,
+                   similarity_score, prompt_tokens, completion_tokens, total_tokens,
+                   cost_usd::float, latency_ms, status_code, fallback_used, created_at
+            FROM request_logs
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+    return [dict(r) for r in rows]
+
+
+@app.get("/v1/metrics/shadow", tags=["Telemetry"])
+async def metrics_shadow(limit: int = Query(default=25, ge=1, le=100)) -> dict:
+    """Return recent shadow-mode LLM-as-a-Judge evaluations and win summary."""
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id::text, primary_model, shadow_model, judge_model, winner,
+                   primary_score, shadow_score, judge_reasoning,
+                   shadow_latency_ms, shadow_cost_usd::float, created_at
+            FROM shadow_evals
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+        summary = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*)::int AS total_evals,
+                COUNT(*) FILTER (WHERE winner = 'primary')::int AS primary_wins,
+                COUNT(*) FILTER (WHERE winner = 'shadow')::int AS shadow_wins,
+                COUNT(*) FILTER (WHERE winner = 'tie')::int AS ties
+            FROM shadow_evals
+            """
+        )
+
+    return {
+        "summary": dict(summary) if summary else {},
+        "evals": [dict(r) for r in rows],
+    }
